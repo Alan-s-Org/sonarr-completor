@@ -1,6 +1,6 @@
 """Sonarr completion engine: interactive search, Sonarr-ranked picking (approved releases,
 releaseWeight order), season-pack force-grab only when no singles exist, qB per-file
-trimming, disk-guarded. Importable; driven by app.py's worker thread."""
+trimming. Importable; driven by app.py's worker thread."""
 import json, urllib.request, urllib.parse, urllib.error, re, time, collections, threading, os
 
 VIDEO = (".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov", ".wmv")
@@ -37,9 +37,6 @@ class Config:
         self.max_queue        = int(env("MAX_QUEUE", "5"))       # 0 disables the throttle
         self.queue_poll       = float(env("QUEUE_POLL", "30"))   # s between queue-depth checks while waiting
         self.inflight_grace   = float(env("INFLIGHT_GRACE", "180"))  # s a just-grabbed hash still holds a slot before the queue shows it
-        self.min_free_gb      = float(env("MIN_FREE_GB", "250"))
-        self.nvme_path        = env("NVME_PATH", "/nvme")          # nvme pool mounted read-only
-        self.nvme_min_free_gb = float(env("NVME_MIN_FREE_GB", "250"))
         self.loop_interval    = int(env("LOOP_INTERVAL", "3600"))
         self.trim_interval    = int(env("TRIM_INTERVAL", "120"))
         self.min_single = 40 * 1024 * 1024
@@ -54,7 +51,7 @@ class Engine:
         self.logbuf = collections.deque(maxlen=600)
         self.lock = threading.Lock()
         self.state = {
-            "status": "idle",          # idle | sweeping | searching | trimming | paused | stopped | disk-stop
+            "status": "idle",          # idle | sweeping | searching | trimming | throttled | paused
             "activity": "",
             "last_sweep": None,
             "last_trim": None,
@@ -335,7 +332,7 @@ class Engine:
         by_abs = bool(ep.get("absoluteEpisodeNumber")) and ep.get("absoluteEpisodeNumber") in an
         return by_se or by_abs
 
-    # ---------- disk guard ----------
+    # ---------- free space (display only) ----------
     def disk_free_gb(self):
         # Use root-folder free space (the library disks /data), NOT /api/v3/diskspace
         # whose min can be a small unrelated mount like /config on the ssd pool.
@@ -350,26 +347,6 @@ class Engine:
             if data:
                 return min(d.get("freeSpace", 0) for d in data) / 1e9
         return None
-
-    def nvme_free_gb(self):
-        try:
-            st = os.statvfs(self.cfg.nvme_path)
-            return st.f_bavail * st.f_frsize / 1e9
-        except Exception:
-            return None      # not mounted -> guard skipped
-
-    def disk_ok(self):
-        free = self.disk_free_gb()
-        if free is not None and free < self.cfg.min_free_gb:
-            self.log(f"!! DISK GUARD: array {free:.0f}GB free < {self.cfg.min_free_gb}GB -> pause")
-            self.set(status="disk-stop")
-            return False
-        nvme = self.nvme_free_gb()
-        if nvme is not None and nvme < self.cfg.nvme_min_free_gb:
-            self.log(f"!! NVME GUARD: pool {nvme:.0f}GB free < {self.cfg.nvme_min_free_gb}GB -> pause")
-            self.set(status="nvme-stop")
-            return False
-        return True
 
     # ---------- concurrency throttle ----------
     def active_downloads(self):
@@ -394,14 +371,14 @@ class Engine:
 
     def wait_for_slot(self, stop_check=lambda: False):
         """Block until fewer than max_queue downloads are active, so the next grab is only
-        added once an import frees a slot. Returns False if stopped or a disk guard trips."""
+        added once an import frees a slot. Returns False if stopped."""
         if self.cfg.max_queue <= 0:
             return True
         prev = self.get_state().get("status")
         waited = False
         wait_start = time.time()
         while True:
-            if stop_check() or not self.disk_ok():
+            if stop_check():
                 return False
             n = self.active_downloads()
             if n >= self.cfg.max_queue:
@@ -638,7 +615,7 @@ class Engine:
         now_ts = time.time()
         prow_raw = None   # lazily fetched once per series (only if Sonarr finds nothing)
         for sn in sorted(todo):
-            if stop_check() or not self.disk_ok(): return
+            if stop_check(): return
             need = [e for e in todo[sn]["need"] if e["id"] not in inq]
             if not need: continue
             key = f"{series_id}:{sn}"
@@ -698,7 +675,7 @@ class Engine:
                     time.sleep(self.cfg.grab_delay)
                 done = set()   # a multi-episode release covering several eps is grabbed ONCE
                 for ep, b in plan:
-                    if stop_check() or not self.disk_ok(): return
+                    if stop_check(): return
                     if b["guid"] in done: continue
                     if not self.wait_for_slot(stop_check): return
                     if self._grab(b, f"{s['title']} S{sn}E{ep.get('episodeNumber')}"):
@@ -726,15 +703,12 @@ class Engine:
 
     def sweep(self, stop_check=lambda: False):
         self.set(status="sweeping", grabbed_sweep=0, needs_manual=0)
-        if not self.disk_ok():
-            return
         self.enforce_public_policy()   # a sweep can run for hours; don't let publics seed meanwhile
         targets = self.list_targets()
         self.log(f"SWEEP start: {len(targets)} incomplete shows")
         for i, t in enumerate(targets, 1):
             if stop_check():
                 self.log("sweep stopped"); break
-            if not self.disk_ok(): break
             self.set(sweep_progress=f"{i}/{len(targets)}")
             self.grab_series(t["id"], stop_check)
         self.set(last_sweep=time.strftime("%Y-%m-%d %H:%M"), activity="", sweep_progress="")

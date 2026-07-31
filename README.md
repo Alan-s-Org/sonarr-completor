@@ -9,7 +9,7 @@ Huntarr-style TV completion for Sonarr, packaged as a small Docker container wit
 - **Packs rank French-first** (`MULTi-VFF > VFF > MULTi > FRdub > VOSTFR > VO`, Sonarr order as tiebreak) because Sonarr's CFs miss untagged `MULTi` releases (cf=0), letting VOSTFR outrank a French+VO MULTi.
 - **qB per-file trimming:** when a pack is grabbed to fill a partial season, sets qBittorrent file priorities so **only the missing episodes download** (qB still marks the torrent complete → Sonarr imports normally).
 - **Zombie-queue janitor:** a trimmed/partial pack always ends `importBlocked` in Sonarr ("one or more episodes expected in this release were not imported") after the missing eps import — Sonarr never clears it, and each one eats a `MAX_QUEUE` slot until grabbing freezes. `clear_zombie_imports` drops those records (queue-only — the torrent keeps seeding) once **every** episode of the download is on disk; it runs on the janitor tick *and* from inside the queue-full wait, so a wedged queue self-heals. Blocked records with episodes genuinely missing are left (EN-tracker ones get reaped, the rest are logged `NEEDS-MANUAL`). Disable with `CLEAR_ZOMBIES=no`.
-- **Continuous loop** (self-heals removed/failed grabs) + **disk guard** (stops sweeping below `MIN_FREE_GB`).
+- **Continuous loop** (self-heals removed/failed grabs) + **concurrency throttle** (never more than `MAX_QUEUE` downloads active).
 - **AI on-call tickets** (`AI_TICKETS=yes`): when something needs a brain — queue wedged >45 min despite the janitors (`wedged-queue`), an import blocked with episodes genuinely missing (`import-blocked`), episodes with no release anywhere (`no-release`, aggregated per sweep) — a deduped JSON ticket is written to `/config/ai-tickets/`. The host's **AI Issue Dispatcher** user script (cron */10) runs Claude Code headless on each ticket to diagnose/fix within guardrails and reports via Unraid notifications. Each (kind,key) pages once ever (`/config/tickets_filed.json`).
 
 ## UI — http://10.0.1.3:8088
@@ -28,7 +28,7 @@ After editing code, rebuild and recreate the container (Unraid: Docker tab → s
 
 ## Config (env / Unraid template fields)
 `SONARR_URL`, `SONARR_API_KEY`, `QB_URL`, `GAP_LIMIT` (151),
-`SEARCH_DELAY` (20s), `MIN_FREE_GB` (250), `LOOP_INTERVAL` (3600s), `TRIM_INTERVAL` (120s),
+`SEARCH_DELAY` (20s), `LOOP_INTERVAL` (3600s), `TRIM_INTERVAL` (120s),
 `START_PAUSED` (blank/1).
 
 ## Files

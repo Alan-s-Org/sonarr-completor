@@ -14,7 +14,6 @@ services:
       - GAP_LIMIT=151          # skip bottomless shows (>=151 missing)
       - SINGLE_THRESHOLD=2     # season missing <=2 -> singles, else pack
       - SEARCH_DELAY=20        # seconds between interactive searches (tracker politeness)
-      - MIN_FREE_GB=250        # disk guard: stop sweeping below this free space
       - LOOP_INTERVAL=3600     # seconds between continuous sweeps
       - TRIM_INTERVAL=120      # seconds between qB pack-trim passes
     volumes:

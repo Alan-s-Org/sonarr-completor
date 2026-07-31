@@ -10,7 +10,7 @@ header{display:flex;align-items:center;gap:14px;padding:14px 20px;border-bottom:
 h1{font-size:17px;margin:0;font-weight:600}
 .badge{padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
 .b-idle{background:#21303f;color:var(--mut)}.b-sweeping,.b-searching,.b-trimming{background:#16321f;color:var(--acc)}
-.b-paused,.b-throttled{background:#3a2d12;color:var(--warn)}.b-disk-stop,.b-nvme-stop,.b-stopped{background:#3a1715;color:var(--bad)}
+.b-paused,.b-throttled{background:#3a2d12;color:var(--warn)}.b-stopped,.b-crashed{background:#3a1715;color:var(--bad)}
 .wrap{padding:18px 20px;display:grid;gap:16px;grid-template-columns:1fr 1fr;max-width:1500px}
 .full{grid-column:1/3}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px}
@@ -98,7 +98,7 @@ async function refresh(){
     document.getElementById('s_queue').textContent=(st.active??L.queue??'–')+(st.max_queue?(' / '+st.max_queue):'');
     document.getElementById('runstats').textContent=
       `grabbed ${st.grabbed_total} (sweep ${st.grabbed_sweep}${st.sweep_progress?' · '+st.sweep_progress:''}) · via-prowlarr ${st.prowlarr_grabbed??0} · fails ${st.fails} · needs-manual ${st.needs_manual} · retry-backoff ${st.backoff??0} · trimmed ${st.trimmed_total} · reaped ${st.reaped_total??0} · last sweep ${st.last_sweep||'—'}`;
-    document.getElementById('loopinfo').textContent=`loop ${Math.round(st.loop_interval/60)}min · guard <${st.min_free_gb}GB`;
+    document.getElementById('loopinfo').textContent=`loop ${Math.round(st.loop_interval/60)}min · queue max ${st.max_queue}`;
   }catch(e){}
 }
 async function refreshShows(){

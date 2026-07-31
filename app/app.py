@@ -74,7 +74,6 @@ def status():
     st["backoff"] = len(engine.attempts)
     st["library"] = engine.library_summary()
     st["loop_interval"] = cfg.loop_interval
-    st["min_free_gb"] = cfg.min_free_gb
     st["max_queue"] = cfg.max_queue
     st["active"] = engine.active_downloads()
     return jsonify(st)
