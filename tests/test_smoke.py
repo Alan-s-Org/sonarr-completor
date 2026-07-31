@@ -1,9 +1,10 @@
 """Smoke test: stub every upstream HTTP call, exercise engine + Flask routes."""
-import sys, os, json, tempfile, types, pathlib
+import sys, os, json, tempfile, types, pathlib, threading
 
 STATE = tempfile.mkdtemp()
 os.environ.update(STATE_DIR=STATE, SEARCH_DELAY="0", GRAB_DELAY="0", QUEUE_POLL="0",
-                  START_PAUSED="1", AI_TICKETS="no", SONARR_API_KEY="test-key")
+                  START_PAUSED="1", AI_TICKETS="no", SONARR_API_KEY="test-key",
+                  STATUS_REFRESH="3600")   # keep the snapshot thread out of the way
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "app"))
 
 import engine as E
@@ -33,7 +34,7 @@ RELEASES = [
 
 
 def fake_son(self, path, method="GET", data=None, timeout=120, attempts=2, ttl=0):
-    CALLS.append(("son", method, path))
+    CALLS.append((threading.current_thread().name, "son", method, path))
     if path.startswith("/api/v3/series/"):    return SERIES[0]
     if path.startswith("/api/v3/series"):     return SERIES
     if path.startswith("/api/v3/episode"):    return EPISODES
@@ -50,7 +51,7 @@ def fake_son(self, path, method="GET", data=None, timeout=120, attempts=2, ttl=0
 
 
 def fake_qb(self, path, data=None, timeout=30, ttl=0):
-    CALLS.append(("qb", path))
+    CALLS.append((threading.current_thread().name, "qb", path))
     if "torrents/info" in path:  return []
     if "torrents/files" in path: return []
     return {"success_count": 1, "added_torrent_ids": ["c" * 40]}
@@ -100,12 +101,14 @@ assert "min_free_gb" not in status, "min_free_gb still in /api/status"
 html = c.get("/").data.decode()
 assert "min_free_gb" not in html and "disk-stop" not in html
 
-# /api/status and /api/shows must be served from the snapshot: zero upstream calls
-A.CALLS = CALLS
-before = len(CALLS)
+# /api/status and /api/shows must be served from the snapshot: the request thread makes
+# no upstream call at all. Counted per-thread, since the snapshot thread legitimately does.
+here = threading.current_thread().name
+before = [c_ for c_ in CALLS if c_[0] == here]
 for _ in range(5):
     c.get("/api/status"); c.get("/api/shows")
-assert len(CALLS) == before, f"dashboard still hits Sonarr: {CALLS[before:]}"
+after = [c_ for c_ in CALLS if c_[0] == here]
+assert after == before, f"dashboard still hits Sonarr from the request thread: {after[len(before):]}"
 
 # the snapshot thread is what fetches, and it must produce the same numbers
 snap = A.engine.dashboard_snapshot()
