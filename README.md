@@ -56,7 +56,16 @@ Defaults in parentheses; `yes`/`no` toggles are read as `1|yes|true` = on.
 - `app/engine.py` — completion + trim engine (importable)
 - `app/app.py` — Flask UI + continuous worker thread
 - `app/templates/index.html` — dashboard
+- `tests/` — `python3 tests/run.py` (no pytest, no dev deps)
 - `Dockerfile`, `docker-compose.yml`, `requirements.txt`
+
+## Tests
+```bash
+python3 tests/run.py
+```
+Every upstream call is stubbed, so nothing talks to Sonarr/qB/Prowlarr — safe to run
+anywhere. `test_smoke.py` drives a full sweep, the janitors and every HTTP route;
+`test_regressions.py` pins the bugs that used to kill the worker thread.
 
 ## Not yet (roadmap)
 Needs-manual triage queue · config UI + exclusion list · Prowlarr indexer back-off ·
