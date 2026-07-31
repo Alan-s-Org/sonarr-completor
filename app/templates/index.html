@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sonarr Completor</title>
+<style>
+:root{--bg:#0f1419;--card:#1a212b;--mut:#8b98a5;--fg:#e6edf3;--acc:#3fb950;--warn:#d29922;--bad:#f85149;--bd:#2a3441}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;align-items:center;gap:14px;padding:14px 20px;border-bottom:1px solid var(--bd);flex-wrap:wrap}
+h1{font-size:17px;margin:0;font-weight:600}
+.badge{padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.b-idle{background:#21303f;color:var(--mut)}.b-sweeping,.b-searching,.b-trimming{background:#16321f;color:var(--acc)}
+.b-paused,.b-throttled{background:#3a2d12;color:var(--warn)}.b-disk-stop,.b-nvme-stop,.b-stopped{background:#3a1715;color:var(--bad)}
+.wrap{padding:18px 20px;display:grid;gap:16px;grid-template-columns:1fr 1fr;max-width:1500px}
+.full{grid-column:1/3}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px}
+.card h2{margin:0 0 12px;font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
+.gauge{height:22px;background:#0c1117;border-radius:11px;overflow:hidden;border:1px solid var(--bd)}
+.gauge>div{height:100%;background:linear-gradient(90deg,#2ea043,#3fb950);transition:width .6s}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:6px}
+.stat{background:#0c1117;border:1px solid var(--bd);border-radius:8px;padding:10px}
+.stat .n{font-size:22px;font-weight:700}.stat .l{font-size:11px;color:var(--mut);text-transform:uppercase}
+button{background:#21303f;color:var(--fg);border:1px solid var(--bd);border-radius:7px;padding:8px 14px;font-weight:600;cursor:pointer}
+button:hover{border-color:var(--acc)}button.go{background:#16321f;border-color:#2ea043}button.stop{background:#3a1715;border-color:var(--bad)}
+.btns{display:flex;gap:10px;flex-wrap:wrap}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--bd)}th{color:var(--mut);font-size:11px;text-transform:uppercase}
+td.r,th.r{text-align:right}
+.mini{height:8px;background:#0c1117;border-radius:4px;overflow:hidden;width:90px;display:inline-block;vertical-align:middle}
+.mini>div{height:100%;background:var(--acc)}
+.tbl-scroll{max-height:460px;overflow:auto}
+#log{font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#0c1117;border:1px solid var(--bd);border-radius:8px;padding:10px;height:460px;overflow:auto;white-space:pre-wrap}
+.sm{font-size:12px;color:var(--mut)}
+a.btn{text-decoration:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎬 Sonarr Completor</h1>
+  <span id="status" class="badge b-idle">idle</span>
+  <span id="activity" class="sm"></span>
+  <span style="flex:1"></span>
+  <span class="sm" id="loopinfo"></span>
+</header>
+
+<div class="wrap">
+  <div class="card full">
+    <h2>Library completion <span id="pcttxt" class="sm"></span></h2>
+    <div class="gauge"><div id="gauge" style="width:0%"></div></div>
+    <div class="stats">
+      <div class="stat"><div class="n" id="s_have">–</div><div class="l">Episodes have</div></div>
+      <div class="stat"><div class="n" id="s_missing">–</div><div class="l">Missing</div></div>
+      <div class="stat"><div class="n" id="s_inc">–</div><div class="l">Incomplete shows</div></div>
+      <div class="stat"><div class="n" id="s_queue">–</div><div class="l">Active / max</div></div>
+    </div>
+  </div>
+
+  <div class="card full">
+    <h2>Controls</h2>
+    <div class="btns">
+      <button class="go" onclick="act('run')">▶ Run sweep now</button>
+      <button class="stop" onclick="act('stop')">⏸ Stop / pause</button>
+      <button onclick="act('trim')">✂ Trim packs now</button>
+      <span style="flex:1"></span>
+      <span class="sm" id="runstats"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Incomplete shows <span id="showcount" class="sm"></span></h2>
+    <div class="tbl-scroll">
+      <table><thead><tr><th>Show</th><th class="r">Have/Want</th><th>Progress</th><th class="r">Miss</th><th></th></tr></thead>
+      <tbody id="shows"></tbody></table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Live log</h2>
+    <div id="log"></div>
+  </div>
+</div>
+
+<script>
+async function act(a){await fetch('/api/'+a,{method:'POST'});setTimeout(refresh,400);}
+async function search(id,btn){btn.textContent='queued';btn.disabled=true;await fetch('/api/search/'+id,{method:'POST'});}
+function badge(s){const e=document.getElementById('status');e.textContent=s;e.className='badge b-'+s;}
+async function refresh(){
+  try{
+    const st=await (await fetch('/api/status')).json();
+    badge(st.paused?'paused':st.status);
+    document.getElementById('activity').textContent=st.activity||'';
+    const L=st.library||{};
+    document.getElementById('gauge').style.width=(L.pct||0)+'%';
+    document.getElementById('pcttxt').textContent=(L.pct!=null?L.pct+'% — '+L.have+'/'+L.want+' eps · '+L.free_gb+'GB free':'');
+    document.getElementById('s_have').textContent=L.have??'–';
+    document.getElementById('s_missing').textContent=L.missing??'–';
+    document.getElementById('s_inc').textContent=L.incomplete??'–';
+    document.getElementById('s_queue').textContent=(st.active??L.queue??'–')+(st.max_queue?(' / '+st.max_queue):'');
+    document.getElementById('runstats').textContent=
+      `grabbed ${st.grabbed_total} (sweep ${st.grabbed_sweep}${st.sweep_progress?' · '+st.sweep_progress:''}) · via-prowlarr ${st.prowlarr_grabbed??0} · fails ${st.fails} · needs-manual ${st.needs_manual} · retry-backoff ${st.backoff??0} · trimmed ${st.trimmed_total} · reaped ${st.reaped_total??0} · last sweep ${st.last_sweep||'—'}`;
+    document.getElementById('loopinfo').textContent=`loop ${Math.round(st.loop_interval/60)}min · guard <${st.min_free_gb}GB`;
+  }catch(e){}
+}
+async function refreshShows(){
+  try{
+    const d=await (await fetch('/api/shows')).json();
+    document.getElementById('showcount').textContent='('+d.shows.length+')';
+    document.getElementById('shows').innerHTML=d.shows.map(s=>{
+      const pct=s.want?Math.round(100*s.have/s.want):0;
+      return `<tr><td>${s.title.replace(/</g,'&lt;')}</td><td class="r">${s.have}/${s.want}</td>
+      <td><span class="mini"><div style="width:${pct}%"></div></span></td>
+      <td class="r">${s.missing}</td>
+      <td><button onclick="search(${s.id},this)">search</button></td></tr>`;
+    }).join('');
+  }catch(e){}
+}
+async function refreshLog(){
+  try{
+    const d=await (await fetch('/api/log')).json();
+    const el=document.getElementById('log');const atBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-30;
+    el.textContent=d.lines.join('\n');if(atBottom)el.scrollTop=el.scrollHeight;
+  }catch(e){}
+}
+refresh();refreshShows();refreshLog();
+setInterval(refresh,3000);setInterval(refreshLog,3000);setInterval(refreshShows,15000);
+</script>
+</body>
+</html>

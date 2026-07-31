@@ -1,0 +1,26 @@
+services:
+  sonarr-completor:
+    build: .
+    image: sonarr-completor:latest
+    container_name: sonarr-completor
+    # br0 with its own LAN IP so qB's AuthSubnetWhitelist (10.0.0.0/8) accepts it
+    networks:
+      br0:
+        ipv4_address: 10.0.1.30
+    environment:
+      - SONARR_URL=http://10.0.1.3:8989
+      - SONARR_API_KEY=changeme   # your Sonarr API key (Settings > General)
+      - QB_URL=http://10.0.1.3:1290
+      - GAP_LIMIT=151          # skip bottomless shows (>=151 missing)
+      - SINGLE_THRESHOLD=2     # season missing <=2 -> singles, else pack
+      - SEARCH_DELAY=20        # seconds between interactive searches (tracker politeness)
+      - MIN_FREE_GB=250        # disk guard: stop sweeping below this free space
+      - LOOP_INTERVAL=3600     # seconds between continuous sweeps
+      - TRIM_INTERVAL=120      # seconds between qB pack-trim passes
+    volumes:
+      - /mnt/user/appdata/sonarr-completor:/config
+    restart: unless-stopped
+
+networks:
+  br0:
+    external: true
