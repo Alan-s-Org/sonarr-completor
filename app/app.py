@@ -4,6 +4,9 @@ from flask import Flask, jsonify, render_template, request
 from engine import Config, Engine
 
 cfg = Config()
+if cfg.sonarr_key in ("", "changeme"):
+    raise SystemExit("SONARR_API_KEY is not set — every Sonarr call would 401. "
+                     "Set it from Sonarr > Settings > General > API Key.")
 engine = Engine(cfg)
 app = Flask(__name__)
 
@@ -59,7 +62,8 @@ def worker():
             _started["sweeps"] += 1
 
 
-threading.Thread(target=worker, daemon=True).start()
+_worker_thread = threading.Thread(target=worker, daemon=True)
+_worker_thread.start()
 
 
 @app.route("/")
@@ -77,6 +81,14 @@ def status():
     st["max_queue"] = cfg.max_queue
     st["active"] = engine.active_downloads()
     return jsonify(st)
+
+
+@app.route("/healthz")
+def healthz():
+    """Container liveness. Deliberately makes NO upstream call — a Sonarr outage must not
+    get the container restarted — but does fail if the worker thread died."""
+    alive = _worker_thread.is_alive()
+    return jsonify({"ok": alive, "worker": "alive" if alive else "dead"}), (200 if alive else 503)
 
 
 @app.route("/api/log")

@@ -1,0 +1,9 @@
+.git
+.gitignore
+.dockerignore
+README.md
+docker-compose.yml
+**/__pycache__/
+**/*.py[cod]
+.claude/
+.env

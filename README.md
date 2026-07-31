@@ -12,24 +12,45 @@ Huntarr-style TV completion for Sonarr, packaged as a small Docker container wit
 - **Continuous loop** (self-heals removed/failed grabs) + **concurrency throttle** (never more than `MAX_QUEUE` downloads active).
 - **AI on-call tickets** (`AI_TICKETS=yes`): when something needs a brain — queue wedged >45 min despite the janitors (`wedged-queue`), an import blocked with episodes genuinely missing (`import-blocked`), episodes with no release anywhere (`no-release`, aggregated per sweep) — a deduped JSON ticket is written to `/config/ai-tickets/`. The host's **AI Issue Dispatcher** user script (cron */10) runs Claude Code headless on each ticket to diagnose/fix within guardrails and reports via Unraid notifications. Each (kind,key) pages once ever (`/config/tickets_filed.json`).
 
-## UI — http://10.0.1.3:8088
-Library completion %, episodes have/missing, incomplete-show count, download queue, free space; per-show table with **search-now**; live log; **Run / Stop / Trim** buttons.
+## UI — port 8088
+Library completion %, episodes have/missing, incomplete-show count, download queue, free space; per-show table with **search-now**; live log; **Run / Stop / Trim** buttons. `GET /healthz` is a dependency-free liveness probe (no upstream calls).
+
+The host depends on how you deploy — see below.
 
 ## Networking
-Runs on **host network** so it shares the server IP `10.0.1.3`, which is already in qB's `AuthSubnetWhitelist` (10.0.0.0/8) — needed because qB has `LocalHostAuth=false`. Reaches Sonarr (8989) and qB (1290) by API.
+qB has `LocalHostAuth=false` and authenticates by `AuthSubnetWhitelist` (10.0.0.0/8), so the container needs an address inside 10.0.0.0/8. Two ways to get one, both in use:
+- **docker-compose** — joins the existing `br0` network with its own LAN IP `10.0.1.30`. No `ports:` mapping is needed (or present): the container is directly on the LAN, so the UI is at **http://10.0.1.30:8088**.
+- **Unraid template** (`/boot/config/plugins/dockerMan/templates-user/my-sonarr-completor.xml`) — host network, sharing the server IP, so the UI is at **http://10.0.1.3:8088**.
+
+Either way it reaches Sonarr (8989), qB (1290) and Prowlarr (9696) by API.
 
 ## Build / run
 ```bash
-docker build -t sonarr-completor:latest /mnt/nvme/AIWorkspace/sonarr_completor
-# managed via Unraid template: /boot/config/plugins/dockerMan/templates-user/my-sonarr-completor.xml
-# or docker run --network host ... (see docker-compose.yml for env vars)
+docker compose build && docker compose up -d      # from the repo root
 ```
-After editing code, rebuild and recreate the container (Unraid: Docker tab → sonarr-completor → force update won't rebuild a local image; rebuild via the command above then restart).
+After editing code, rebuild and recreate the container (Unraid: Docker tab → sonarr-completor → force update won't rebuild a local image; rebuild via the command above, then restart).
 
 ## Config (env / Unraid template fields)
-`SONARR_URL`, `SONARR_API_KEY`, `QB_URL`, `GAP_LIMIT` (151),
-`SEARCH_DELAY` (20s), `LOOP_INTERVAL` (3600s), `TRIM_INTERVAL` (120s),
-`START_PAUSED` (blank/1).
+Defaults in parentheses; `yes`/`no` toggles are read as `1|yes|true` = on.
+
+**Connections** — `SONARR_URL` (`http://10.0.1.3:8989`), `SONARR_API_KEY` (**required**, the app refuses to start without it), `QB_URL` (`http://10.0.1.3:1290`), `PORT` (8088), `STATE_DIR` (`/config`).
+
+**Sweep** — `GAP_LIMIT` (151, skip shows missing this many or more), `LOOP_INTERVAL` (3600s between sweeps), `TRIM_INTERVAL` (120s between trim/janitor passes), `START_PAUSED` (blank/1), `SEARCH_DELAY` (20s between interactive searches), `GRAB_DELAY` (4s between grabs).
+
+**Throttle** — `MAX_QUEUE` (5 concurrent downloads; 0 disables), `QUEUE_POLL` (30s between queue-depth checks while waiting), `INFLIGHT_GRACE` (180s a just-grabbed hash holds a slot before the Sonarr queue shows it).
+
+**Prowlarr fallback** (used only when Sonarr's own search finds nothing) — `PROWLARR_FALLBACK` (yes), `PROWLARR_URL` (`http://10.0.1.3:9696`), `PROWLARR_API_KEY` (empty — the fallback is skipped unless set), `PROWLARR_MAX_PARSE` (40 titles parsed per series).
+
+**Janitors — these delete things, and all default to ON:**
+| Var | Default | What it does when on |
+|---|---|---|
+| `CLEAR_ZOMBIES` | yes | Drops `importBlocked` queue records whose episodes are all on disk. Queue-only; the torrent keeps seeding. |
+| `REAP_FAILED` | yes | **Deletes + blocklists** import-failed downloads from `EN_TRACKERS`. |
+| `REAP_STALLED` | yes | **Deletes + blocklists** 0-seed downloads from `EN_TRACKERS` idle longer than `STALL_TIMEOUT_MIN` (20). |
+| `NO_SEED_PUBLIC` | yes | Stops public (non-private) torrents on completion and **deletes torrent + files** `PUBLIC_DELETE_GRACE_MIN` (10) after they leave the Sonarr queue. The library copy survives (hardlink/copy). |
+| `AI_TICKETS` | yes | Writes deduped JSON tickets to `$STATE_DIR/ai-tickets/` for the host's AI dispatcher. |
+
+`EN_TRACKERS` (`pirate bay,nyaa`) scopes both reapers — they only ever touch grabs from these trackers, never Sonarr's native downloads.
 
 ## Files
 - `app/engine.py` — completion + trim engine (importable)
