@@ -39,6 +39,7 @@ class Config:
         self.inflight_grace   = float(env("INFLIGHT_GRACE", "180"))  # s a just-grabbed hash still holds a slot before the queue shows it
         self.loop_interval    = int(env("LOOP_INTERVAL", "3600"))
         self.trim_interval    = int(env("TRIM_INTERVAL", "120"))
+        self.status_refresh   = float(env("STATUS_REFRESH", "20"))   # s between dashboard snapshots
         self.min_single = 40 * 1024 * 1024
         self.min_pack   = 80 * 1024 * 1024
         self.state_dir  = env("STATE_DIR", "/config")
@@ -55,6 +56,8 @@ class Engine:
             "activity": "",
             "last_sweep": None,
             "last_trim": None,
+            "last_sweep_ts": 0.0,      # epoch, so the schedule survives a restart
+            "last_trim_ts": 0.0,
             "grabbed_total": 0,
             "grabbed_sweep": 0,
             "prowlarr_grabbed": 0,
@@ -64,17 +67,21 @@ class Engine:
             "trimmed_total": 0,
             "sweep_progress": "",
         }
+        self._io_warned = False                  # state-dir write failures: warn once, not every save
+        self._logn = 0                           # log lines since the last size check (rotation)
+        self._son_cache = {}                     # path -> (ts, payload) for opt-in memoized Sonarr GETs
+        self._qb_cache = {}                      # path -> (ts, payload) for opt-in memoized qB GETs
         self._load_stats()
         self.attempts = self._load_attempts()
-        self.reaped = set(self._load_reaped())   # normalized titles of reaped bad releases (avoid re-grab)
+        # normalized titles of reaped bad releases (avoid re-grab). A dict, not a set, so
+        # insertion order survives — the cap has to drop the OLDEST, and sorting a set
+        # would instead drop whatever happens to sort first.
+        self.reaped = {t: 0.0 for t in self._read_json("reaped.json", [])}
         self._pending_bottom = set()             # infohashes of our grabs to push to the END of the qB queue
         self._inflight = {}                      # hash -> ts of grabs not yet visible in the Sonarr queue (slot accounting)
         self._blocked_warned = set()             # titles already flagged NEEDS-MANUAL for a blocked import
-        try:
-            with open(os.path.join(cfg.state_dir, "tickets_filed.json")) as f:
-                self._tickets_filed = set(json.load(f))
-        except Exception:
-            self._tickets_filed = set()
+        self._trimmed = {}                       # downloadId -> the file set we already deprioritized
+        self._tickets_filed = {k: 0.0 for k in self._read_json("tickets_filed.json", [])}
         self._nm_batch = []                      # NEEDS-MANUAL items of the current sweep
         self._bl_cache = (0.0, set())            # (ts, {normed sourceTitles}) — Sonarr blocklist, TTL-cached
 
@@ -84,20 +91,35 @@ class Engine:
     def backoff_window(cls, fails):
         return cls.BACKOFF[min(fails, len(cls.BACKOFF) - 1)]
 
-    def _attempts_path(self):
-        return os.path.join(self.cfg.state_dir, "attempts.json")
+    # ---------- state files ----------
+    def _read_json(self, name, default):
+        try:
+            with open(os.path.join(self.cfg.state_dir, name)) as f:
+                return json.load(f)
+        except Exception:
+            return default
+
+    def _write_json(self, name, obj):
+        """Write via a temp file + os.replace. A kill mid-write (Unraid restart, OOM) must
+        not leave a truncated state file: a half-written attempts.json parses as garbage,
+        _read_json swallows it, and every retry backoff is silently lost — so the next
+        sweep re-searches every season and hammers the indexers."""
+        path = os.path.join(self.cfg.state_dir, name)
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(obj, f)
+            os.replace(tmp, path)
+        except Exception as e:
+            if not self._io_warned:            # /config read-only or full: say so once
+                self._io_warned = True
+                self.log(f"  !! cannot write {name}: {e} (state will not persist)")
 
     def _load_attempts(self):
-        try:
-            with open(self._attempts_path()) as f: return json.load(f)
-        except Exception:
-            return {}
+        return self._read_json("attempts.json", {})
 
     def _save_attempts(self):
-        try:
-            with open(self._attempts_path(), "w") as f: json.dump(self.attempts, f)
-        except Exception:
-            pass
+        self._write_json("attempts.json", self.attempts)
 
     def _record_attempt(self, key, got, ts):
         if got:
@@ -112,18 +134,13 @@ class Engine:
     def _norm(t):
         return re.sub(r"[^a-z0-9]", "", (t or "").lower())
 
-    def _load_reaped(self):
-        try:
-            with open(os.path.join(self.cfg.state_dir, "reaped.json")) as f: return json.load(f)
-        except Exception:
-            return []
+    def _remember_reaped(self, title):
+        self.reaped[self._norm(title)] = time.time()
+        for k in list(self.reaped)[:max(0, len(self.reaped) - 2000)]:
+            del self.reaped[k]                  # cap growth, oldest first (insertion order)
 
     def _save_reaped(self):
-        try:
-            with open(os.path.join(self.cfg.state_dir, "reaped.json"), "w") as f:
-                json.dump(sorted(self.reaped)[-2000:], f)   # cap growth
-        except Exception:
-            pass
+        self._write_json("reaped.json", list(self.reaped))
 
     # ---------- AI on-call tickets ----------
     def ticket(self, kind, summary, context=None, key=None):
@@ -147,9 +164,10 @@ class Engine:
                            "context": context or {},
                            "ts": time.strftime("%Y-%m-%dT%H:%M:%S")},
                           f, ensure_ascii=False, indent=1, default=str)
-            self._tickets_filed.add(k)
-            with open(os.path.join(self.cfg.state_dir, "tickets_filed.json"), "w") as f:
-                json.dump(sorted(self._tickets_filed)[-3000:], f)
+            self._tickets_filed[k] = time.time()
+            for old in list(self._tickets_filed)[:max(0, len(self._tickets_filed) - 3000)]:
+                del self._tickets_filed[old]    # cap growth, oldest first (insertion order)
+            self._write_json("tickets_filed.json", list(self._tickets_filed))
             self.log(f"  AI-TICKET {kind}: {summary[:70]}")
         except Exception as e:
             self.log(f"  ticket() failed: {e}")
@@ -167,7 +185,12 @@ class Engine:
             norms = {self._norm(rec["sourceTitle"]) for rec in data["records"] if rec.get("sourceTitle")}
             self._bl_cache = (time.time(), norms)
             return norms
-        return cached   # fetch failed -> keep last-known rather than dropping protection
+        # Fetch failed -> keep last-known rather than dropping protection, but ALSO stamp the
+        # cache (backdated so we retry in a minute). Without this the TTL never starts and a
+        # 500ing blocklist endpoint puts one 2-minute-worst-case HTTP call on the per-candidate
+        # hot path — a 300-release season would then take days.
+        self._bl_cache = (time.time() - 240, cached)
+        return cached
 
     # ---------- logging / state ----------
     def log(self, msg):
@@ -176,7 +199,13 @@ class Engine:
         if self._log_cb:
             self._log_cb(line)
         try:
-            with open(os.path.join(self.cfg.state_dir, "completor.log"), "a") as f:
+            path = os.path.join(self.cfg.state_dir, "completor.log")
+            self._logn += 1
+            if self._logn >= 200:   # rotate at ~5MB, keeping one generation, so months of
+                self._logn = 0      # janitor chatter can't quietly fill the appdata share
+                if os.path.getsize(path) > 5_000_000:
+                    os.replace(path, path + ".1")
+            with open(path, "a") as f:
                 f.write(line + "\n")
         except Exception:
             pass
@@ -189,27 +218,34 @@ class Engine:
         with self.lock:
             return dict(self.state)
 
-    def _stats_path(self):
-        return os.path.join(self.cfg.state_dir, "stats.json")
-
     def _save_stats(self):
-        try:
-            with open(self._stats_path(), "w") as f:
-                json.dump({k: self.state[k] for k in
-                           ("grabbed_total", "fails", "needs_manual", "trimmed_total",
-                            "last_sweep", "last_trim")}, f)
-        except Exception:
-            pass
+        with self.lock:
+            self._write_json("stats.json", {k: self.state[k] for k in
+                                            ("grabbed_total", "fails", "trimmed_total",
+                                             "last_sweep", "last_trim", "last_sweep_ts",
+                                             "last_trim_ts")})
 
     def _load_stats(self):
-        try:
-            with open(self._stats_path()) as f:
-                self.state.update(json.load(f))
-        except Exception:
-            pass
+        self.state.update(self._read_json("stats.json", {}))
 
     # ---------- API ----------
-    def son(self, path, method="GET", data=None, timeout=120, attempts=2):
+    def son(self, path, method="GET", data=None, timeout=120, attempts=2, ttl=0):
+        """ttl>0 memoizes a GET for that many seconds; any non-GET drops the whole memo,
+        since it just changed the state the memo describes.
+
+        Non-GETs are never retried. POST /api/v3/release is not idempotent: Sonarr fetches
+        the torrent and hands it to qB synchronously, so a slow indexer can blow the 120s
+        timeout on a grab Sonarr *did* process — retrying would grab the same release twice,
+        burning two MAX_QUEUE slots, and the second timeout would then also mark it failed."""
+        if method != "GET":
+            attempts = 1
+            with self.lock:
+                self._son_cache.clear()
+        elif ttl:
+            with self.lock:
+                hit = self._son_cache.get(path)
+            if hit and time.time() - hit[0] < ttl:
+                return hit[1]
         body = json.dumps(data).encode() if data is not None else None
         req = urllib.request.Request(self.cfg.sonarr_url + path, data=body, method=method,
                                      headers={"X-Api-Key": self.cfg.sonarr_key,
@@ -217,14 +253,29 @@ class Engine:
         for a in range(attempts):
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as r:
-                    raw = r.read(); return json.loads(raw) if raw else None
+                    raw = r.read()
+                out = json.loads(raw) if raw else None
+                if ttl and method == "GET":
+                    with self.lock:
+                        self._son_cache[path] = (time.time(), out)
+                return out
             except urllib.error.HTTPError as e:
                 return {"_error": f"HTTP {e.code} {e.read()[:160]!r}"}
             except Exception as e:
                 if a == attempts - 1: return {"_error": str(e)}
                 time.sleep(4)
 
-    def qb(self, path, data=None, timeout=30):
+    def qb(self, path, data=None, timeout=30, ttl=0):
+        """Same memo contract as son(): ttl>0 caches a read, any call carrying a body is a
+        mutation and drops the memo."""
+        if data is not None:
+            with self.lock:
+                self._qb_cache.clear()
+        elif ttl:
+            with self.lock:
+                hit = self._qb_cache.get(path)
+            if hit and time.time() - hit[0] < ttl:
+                return hit[1]
         url = self.cfg.qb_url + path
         body = urllib.parse.urlencode(data).encode() if data else None
         headers = {"Content-Type": "application/x-www-form-urlencoded"} if body else {}
@@ -232,8 +283,12 @@ class Engine:
             try:
                 with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=timeout) as r:
                     raw = r.read()
-                    try: return json.loads(raw)
-                    except Exception: return raw.decode(errors="ignore")
+                try: out = json.loads(raw)
+                except Exception: out = raw.decode(errors="ignore")
+                if ttl and data is None:
+                    with self.lock:
+                        self._qb_cache[path] = (time.time(), out)
+                return out
             except urllib.error.HTTPError as e:
                 return {"_error": f"HTTP {e.code}", "_code": e.code}   # don't retry 4xx (avoids dup-add)
             except Exception as e:
@@ -311,7 +366,7 @@ class Engine:
     def usable(self, r, allowed, minsize):
         nt = self._norm(r.get("title", ""))
         if nt in self.reaped or nt in self._blocklisted(): return False   # reaped, or blocklisted (purgarr/Sonarr)
-        if r.get("quality", {}).get("quality", {}).get("name") not in allowed: return False
+        if ((r.get("quality") or {}).get("quality") or {}).get("name") not in allowed: return False
         if (r.get("size") or 0) < minsize: return False
         if r.get("protocol") == "torrent" and (r.get("seeders") or 0) < 1: return False
         # skip releases the Sonarr profile actively rejects (VFQ/VQ/FanSUB/FastSUB/DV = -1000);
@@ -349,32 +404,38 @@ class Engine:
         return None
 
     # ---------- concurrency throttle ----------
-    def active_downloads(self):
+    def active_downloads(self, records=None):
         """Number of downloads currently occupying a queue slot = distinct torrents in
         the Sonarr queue (one per downloadId, so a season pack counts once) PLUS any grab
         we just issued that hasn't surfaced in the queue yet. A slot frees only when a
-        download finishes importing (its record leaves the queue)."""
-        q = self.son("/api/v3/queue?pageSize=3000")
+        download finishes importing (its record leaves the queue).
+
+        Pass `records` to reuse a queue fetch the caller already made. _inflight is touched
+        by the worker and by app.py's snapshot thread, so every read/expire of it is under
+        the lock — an unguarded `del` here raced two ways: KeyError on a double-expire, and
+        `RuntimeError: dictionary changed size during iteration` against a concurrent grab."""
+        if records is None:
+            q = self.son("/api/v3/queue?pageSize=3000", ttl=15)
+            records = q.get("records", []) if isinstance(q, dict) else []
         qids = set()
-        if isinstance(q, dict):
-            for r in q.get("records", []):
-                dl = (r.get("downloadId") or "").lower()
-                if dl:
-                    qids.add(dl)
+        for r in records:
+            dl = (r.get("downloadId") or "").lower()
+            if dl:
+                qids.add(dl)
         now = time.time()
-        for h, ts in list(self._inflight.items()):
-            if h in qids:
-                continue                          # now visible in the queue -> counted there
-            if now - ts > self.cfg.inflight_grace:
-                del self._inflight[h]             # gone too long: imported or failed -> release the slot
-        return len(qids | set(self._inflight))
+        with self.lock:
+            for h, ts in list(self._inflight.items()):
+                if h not in qids and now - ts > self.cfg.inflight_grace:
+                    self._inflight.pop(h, None)   # gone too long: imported or failed -> release the slot
+            return len(qids | set(self._inflight))
 
     def wait_for_slot(self, stop_check=lambda: False):
         """Block until fewer than max_queue downloads are active, so the next grab is only
         added once an import frees a slot. Returns False if stopped."""
         if self.cfg.max_queue <= 0:
             return True
-        prev = self.get_state().get("status")
+        st = self.get_state()
+        prev, prev_act = st.get("status"), st.get("activity", "")
         waited = False
         wait_start = time.time()
         while True:
@@ -383,14 +444,18 @@ class Engine:
             n = self.active_downloads()
             if n >= self.cfg.max_queue:
                 # a wedged queue can only shrink if the janitors run — and in the worker
-                # loop they sit AFTER sweep(), which this very wait is blocking
+                # loop they sit AFTER sweep(), which this very wait is blocking. Run ALL of
+                # them, not a short-circuiting `or` chain: reap_stalled is the only one that
+                # clears 0-seed torrents, which is exactly how a queue wedges hardest.
                 self.enforce_public_policy()
-                if self.clear_zombie_imports() or self.reap_failed_downloads():
+                freed = (self.clear_zombie_imports() + self.reap_failed_downloads()
+                         + self.reap_stalled_downloads())
+                if freed:
                     n = self.active_downloads()
             if n < self.cfg.max_queue:
                 if waited:
                     self.log(f"  queue slot free ({n}/{self.cfg.max_queue}) -> next grab")
-                    self.set(status=prev, activity=self.get_state().get("activity", ""))
+                    self.set(status=prev, activity=prev_act)
                 return True
             if not waited:
                 self.log(f"  QUEUE FULL {n}/{self.cfg.max_queue} active -> waiting for an import to finish")
@@ -409,15 +474,16 @@ class Engine:
 
     # ---------- targets ----------
     def queued_episode_ids(self):
-        q = self.son("/api/v3/queue?pageSize=3000")
+        q = self.son("/api/v3/queue?pageSize=3000", ttl=30)   # once per series otherwise
         ids = set()
         for rec in (q.get("records", []) if isinstance(q, dict) else []):
             if rec.get("episodeId"): ids.add(rec["episodeId"])
         return ids
 
-    def list_targets(self):
+    def list_targets(self, series=None):
         """series with 0 < missing < gap_limit, monitored; fewest-missing first."""
-        series = self.son("/api/v3/series")
+        if series is None:
+            series = self.son("/api/v3/series")
         if not isinstance(series, list): return []
         out = []
         for s in series:
@@ -430,8 +496,9 @@ class Engine:
         out.sort(key=lambda x: x["missing"])
         return out
 
-    def library_summary(self):
-        series = self.son("/api/v3/series")
+    def library_summary(self, series=None, queue_total=None):
+        if series is None:
+            series = self.son("/api/v3/series")
         if not isinstance(series, list): return {}
         have = want = 0; incomplete = 0; missing = 0
         for s in series:
@@ -442,10 +509,30 @@ class Engine:
             if m > 0:
                 incomplete += 1; missing += m
         pct = round(100 * have / want, 1) if want else 100.0
-        q = self.son("/api/v3/queue?pageSize=1")
+        if queue_total is None:
+            q = self.son("/api/v3/queue?pageSize=1")
+            queue_total = q.get("totalRecords", 0) if isinstance(q, dict) else 0
         return {"have": have, "want": want, "pct": pct, "incomplete": incomplete,
-                "missing": missing, "queue": q.get("totalRecords", 0) if isinstance(q, dict) else 0,
+                "missing": missing, "queue": queue_total,
                 "free_gb": round(self.disk_free_gb() or 0)}
+
+    def dashboard_snapshot(self):
+        """Everything the UI renders, from ONE pass over the Sonarr API.
+
+        Called only by app.py's snapshot thread on a timer — never from a request thread.
+        /api/status used to do this work inline, so an open dashboard cost ~84 Sonarr
+        requests/minute PER TAB, each able to block for minutes if Sonarr was slow.
+        Returns None if Sonarr is unreachable, so the caller can keep serving the last
+        good snapshot and mark it stale instead of rendering a library that looks empty."""
+        series = self.son("/api/v3/series")
+        if not isinstance(series, list):
+            return None
+        q = self.son("/api/v3/queue?pageSize=3000")
+        records = q.get("records", []) if isinstance(q, dict) else []
+        total = q.get("totalRecords", len(records)) if isinstance(q, dict) else 0
+        return {"library": self.library_summary(series, total),
+                "shows": self.list_targets(series),
+                "active": self.active_downloads(records)}
 
     @staticmethod
     def _infohash(r):
@@ -459,20 +546,19 @@ class Engine:
     # ---------- grabbing ----------
     def _grab(self, r, label):
         tier = TIER_NAME[self.lang_tier(r)]
-        q = r.get("quality", {}).get("quality", {}).get("name")
+        q = ((r.get("quality") or {}).get("quality") or {}).get("name")
         res = self.son("/api/v3/release", "POST", {"guid": r["guid"], "indexerId": r["indexerId"]})
         ok = isinstance(res, dict) and not res.get("_error")
         self.log(f"  {'GRABBED' if ok else 'FAIL'} [{label}] {tier} {q} seed={r.get('seeders')} :: {r.get('title','')[:70]}")
+        h = self._infohash(r) if ok else None          # Sonarr adds async -> push to bottom on next cycle
         with self.lock:
             if ok:
                 self.state["grabbed_total"] += 1; self.state["grabbed_sweep"] += 1
+                if h:
+                    self._pending_bottom.add(h)
+                    self._inflight[h] = time.time()    # hold a queue slot until it surfaces / imports
             else:
                 self.state["fails"] += 1
-        if ok:
-            h = self._infohash(r)                      # Sonarr adds async -> push to bottom on next cycle
-            if h:
-                self._pending_bottom.add(h)
-                self._inflight[h.lower()] = time.time()   # hold a queue slot until it surfaces / imports
         return ok
 
     # ---------- Prowlarr fallback (when Sonarr's search finds nothing) ----------
@@ -504,7 +590,7 @@ class Engine:
 
     def _grab_qb(self, rel, label):
         tier = TIER_NAME[self.lang_tier(rel)]
-        q = rel.get("quality", {}).get("quality", {}).get("name")
+        q = ((rel.get("quality") or {}).get("quality") or {}).get("name")
         magnet = rel.get("_magnet")
         if not magnet:
             self.log(f"  FAIL(prowlarr,no-link) [{label}]"); return False
@@ -514,25 +600,37 @@ class Engine:
         res = self.qb("/api/v2/torrents/add", add)
         ok = ((isinstance(res, dict) and (res.get("success_count", 0) >= 1 or res.get("_code") == 409))
               or (isinstance(res, str) and "ok" in res.lower()))
-        if ok and isinstance(res, dict):
-            ids = res.get("added_torrent_ids") or []
+        ids = []
+        if ok:
+            if isinstance(res, dict):
+                ids = [h.lower() for h in (res.get("added_torrent_ids") or [])]
+            if not ids:
+                # qB can answer with a plain "Ok." body (the success check above accepts it)
+                # or omit the id list — derive the hash from the magnet instead, otherwise the
+                # grab silently holds no MAX_QUEUE slot and never gets pushed down the queue.
+                h = self._infohash(rel)
+                ids = [h] if h else []
             if ids:                              # qB sometimes adds stopped -> explicitly start; push to END
                 self.qb("/api/v2/torrents/start", {"hashes": "|".join(ids)})
                 self.qb("/api/v2/torrents/bottomPrio", {"hashes": "|".join(ids)})
-                self._pending_bottom.update(h.lower() for h in ids)
-                for h in ids: self._inflight[h.lower()] = time.time()  # hold a queue slot until it surfaces / imports
         self.log(f"  {'GRABBED(prowlarr)' if ok else 'FAIL(prowlarr)'} [{label}] {tier} {q} "
                  f"seed={rel.get('seeders')} :: {rel.get('title','')[:62]}")
         with self.lock:
             if ok:
                 self.state["grabbed_total"] += 1; self.state["grabbed_sweep"] += 1
                 self.state["prowlarr_grabbed"] += 1
+                self._pending_bottom.update(ids)
+                for h in ids:
+                    self._inflight[h] = time.time()   # hold a queue slot until it surfaces / imports
             else:
                 self.state["fails"] += 1
         return ok
 
     def prowlarr_fallback(self, series, sn, need, allowed, stop_check, raw):
-        if not raw: return False
+        # ALWAYS a set of covered episode ids — the caller does `ep["id"] not in <result>`,
+        # so returning a bool here (the old `return False`) raised TypeError and killed the
+        # worker thread outright. Prowlarr returning nothing is routine, not exceptional.
+        if not raw: return set()
         parsed, count = [], 0
         for r in sorted(raw, key=lambda x: -(x.get("seeders") or 0)):
             if count >= self.cfg.prowlarr_max_parse: break
@@ -674,14 +772,17 @@ class Engine:
                         plan, nosingle = [], []   # pack covers the whole season
                     time.sleep(self.cfg.grab_delay)
                 done = set()   # a multi-episode release covering several eps is grabbed ONCE
+                failed = []
                 for ep, b in plan:
                     if stop_check(): return
                     if b["guid"] in done: continue
                     if not self.wait_for_slot(stop_check): return
                     if self._grab(b, f"{s['title']} S{sn}E{ep.get('episodeNumber')}"):
                         got_any = True; done.add(b["guid"])
-                    time.sleep(self.cfg.grab_delay)
-                unmet = nosingle
+                    else:
+                        failed.append(ep)   # the grab ERRORED — the episode is still missing.
+                    time.sleep(self.cfg.grab_delay)   # without this it vanished silently: no
+                unmet = nosingle + failed             # Prowlarr retry, no NEEDS-MANUAL, no ticket
 
             # --- Prowlarr fallback for whatever Sonarr's search couldn't cover ---
             if unmet and self.cfg.prowlarr_fallback and self.cfg.prowlarr_key:
@@ -699,19 +800,24 @@ class Engine:
                 with self.lock: self.state["needs_manual"] += 1
                 self.log(f"  NEEDS-MANUAL {s['title']} S{sn}E{ep.get('episodeNumber')} (no release: Sonarr+Prowlarr)")
                 self._nm_batch.append(f"{s['title']} S{sn}E{ep.get('episodeNumber')}")
-            self._record_attempt(key, got_any, now_ts)
+            # stamp NOW, not now_ts: a series with many seasons can take hours (search_delay
+            # + queue waits), and anchoring the backoff to the series start would let late
+            # seasons come out of backoff early.
+            self._record_attempt(key, got_any, time.time())
 
     def sweep(self, stop_check=lambda: False):
         self.set(status="sweeping", grabbed_sweep=0, needs_manual=0)
         self.enforce_public_policy()   # a sweep can run for hours; don't let publics seed meanwhile
         targets = self.list_targets()
         self.log(f"SWEEP start: {len(targets)} incomplete shows")
+        completed = True
         for i, t in enumerate(targets, 1):
             if stop_check():
-                self.log("sweep stopped"); break
+                self.log("sweep stopped"); completed = False; break
             self.set(sweep_progress=f"{i}/{len(targets)}")
             self.grab_series(t["id"], stop_check)
-        self.set(last_sweep=time.strftime("%Y-%m-%d %H:%M"), activity="", sweep_progress="")
+        self.set(last_sweep=time.strftime("%Y-%m-%d %H:%M"), last_sweep_ts=time.time(),
+                 activity="", sweep_progress="")
         self._save_stats()
         if self.get_state()["status"] == "sweeping":
             self.set(status="idle")
@@ -723,6 +829,7 @@ class Engine:
                         {"episodes": items[:200]},
                         key="|".join(items)[:500])
             self._nm_batch = []
+        return completed
 
     # ---------- reap failed EN-tracker downloads ----------
     def _is_en_source(self, src):
@@ -740,7 +847,7 @@ class Engine:
         (verified live 2026-07-11). Blocked records with episodes genuinely missing are
         left alone (reap_failed handles EN trackers; the rest are flagged NEEDS-MANUAL)."""
         if not self.cfg.clear_zombies: return 0
-        q = self.son("/api/v3/queue?pageSize=3000&includeEpisode=true")
+        q = self.son("/api/v3/queue?pageSize=3000&includeEpisode=true", ttl=15)
         if not isinstance(q, dict): return 0
         bydl = collections.defaultdict(list)
         for r in q.get("records", []):
@@ -794,7 +901,7 @@ class Engine:
         'remove torrent AND delete content', which nukes a not-yet-imported download
         (verified live 2026-07-11: a capped donor was deleted with its files)."""
         if not self.cfg.no_seed_public: return 0
-        tors = self.qb("/api/v2/torrents/info?category=tv-sonarr")
+        tors = self.qb("/api/v2/torrents/info?category=tv-sonarr", ttl=15)
         if not isinstance(tors, list): return 0
         pub = [t for t in tors if t.get("private") is False and t.get("hash")]
         if not pub: return 0
@@ -803,7 +910,7 @@ class Engine:
         if stop:
             self.qb("/api/v2/torrents/stop", {"hashes": "|".join(stop)})
             self.log(f"  NO-SEED stopped {len(stop)} completed public torrent(s)")
-        q = self.son("/api/v3/queue?pageSize=3000")
+        q = self.son("/api/v3/queue?pageSize=3000", ttl=15)
         if not isinstance(q, dict): return 0
         inq = {(r.get("downloadId") or "").lower() for r in q.get("records", [])}
         now = time.time(); deleted = 0
@@ -821,10 +928,14 @@ class Engine:
         """Delete + blocklist import-failed downloads from EN trackers (TPB/Nyaa), so the
         completor grabs a different release next sweep. src = Sonarr indexer or qB tag."""
         if not self.cfg.reap_failed: return 0
-        q = self.son("/api/v3/queue?pageSize=2000")
+        q = self.son("/api/v3/queue?pageSize=2000", ttl=15)
         if not isinstance(q, dict): return 0
         reaped = 0
-        for r in q.get("records", []):
+        seen = set()   # the queue holds one record PER EPISODE; deleting any one of them
+        for r in q.get("records", []):   # stops tracking the whole download, so act once
+            dl0 = r.get("downloadId")
+            if dl0 and dl0 in seen:
+                continue
             status = r.get("trackedDownloadStatus")
             state = r.get("trackedDownloadState")
             # import-stage failure only (not a still-downloading / stalled torrent)
@@ -840,15 +951,14 @@ class Engine:
                     src = (info[0].get("tags") or "").lower()
             if not self._is_en_source(src):
                 continue
-            self.reaped.add(self._norm(r.get("title", "")))
+            if dl0: seen.add(dl0)
+            self._remember_reaped(r.get("title", ""))
             self.son(f"/api/v3/queue/{r['id']}?removeFromClient=true&blocklist=true", "DELETE")
             self.log(f"  REAPED(EN import-fail) [{src.strip()[:20]}] {r.get('title','')[:55]}")
             reaped += 1
         if reaped:
             self._save_reaped()
             with self.lock: self.state["reaped_total"] += reaped
-        if self.get_state()["status"] == "reaping":
-            self.set(status="idle")
         return reaped
 
     def reap_stalled_downloads(self):
@@ -858,7 +968,7 @@ class Engine:
         EN-tracker grabs (our own) so it never touches Sonarr's native downloads."""
         if not self.cfg.reap_stalled:
             return 0
-        tors = self.qb("/api/v2/torrents/info?category=tv-sonarr")
+        tors = self.qb("/api/v2/torrents/info?category=tv-sonarr", ttl=15)
         if not isinstance(tors, list):
             return 0
         now = time.time()
@@ -871,18 +981,20 @@ class Engine:
             dead[(t.get("hash") or "").lower()] = t
         if not dead:
             return 0
-        q = self.son("/api/v3/queue?pageSize=5000&includeUnknownSeriesItems=true")
+        q = self.son("/api/v3/queue?pageSize=5000&includeUnknownSeriesItems=true", ttl=15)
         if not isinstance(q, dict):
             return 0
         reaped = 0
+        seen = set()   # one record per episode; one DELETE drops them all (see reap_failed)
         for r in q.get("records", []):
             dl = (r.get("downloadId") or "").lower()
-            if dl not in dead:
+            if dl not in dead or dl in seen:
                 continue
             src = (r.get("indexer") or dead[dl].get("tags") or "").lower()
             if not self._is_en_source(src):             # only our EN-tracker grabs
                 continue
-            self.reaped.add(self._norm(r.get("title", "")))
+            seen.add(dl)
+            self._remember_reaped(r.get("title", ""))
             self.son(f"/api/v3/queue/{r['id']}?removeFromClient=true&blocklist=true", "DELETE")
             self.log(f"  REAPED(stalled 0-seed) [{src.strip()[:20]}] {r.get('title','')[:55]}")
             reaped += 1
@@ -894,17 +1006,17 @@ class Engine:
 
     def qb_push_bottom(self):
         """Keep our completor grabs at the END of the qB queue (below other downloads)."""
-        if not self._pending_bottom: return
-        hashes = list(self._pending_bottom)
+        with self.lock:
+            hashes = list(self._pending_bottom)
+        if not hashes: return
         self.qb("/api/v2/torrents/bottomPrio", {"hashes": "|".join(hashes)})
         # prune: drop hashes no longer actively downloading (done/imported/removed)
-        info = self.qb("/api/v2/torrents/info?category=tv-sonarr")
+        info = self.qb("/api/v2/torrents/info?category=tv-sonarr", ttl=15)
         if isinstance(info, list):
             active = {t["hash"].lower() for t in info
                       if t.get("state") in ("downloading", "queuedDL", "stalledDL", "metaDL", "stoppedDL")}
-            self._pending_bottom &= active
-        if len(self._pending_bottom) > 1000:
-            self._pending_bottom = set(list(self._pending_bottom)[-1000:])
+            with self.lock:
+                self._pending_bottom &= active
 
     # ---------- qB pack trim ----------
     @staticmethod
@@ -919,7 +1031,7 @@ class Engine:
 
     def trim_packs(self):
         self.set(status="trimming")
-        q = self.son("/api/v3/queue?pageSize=3000&includeEpisode=true")
+        q = self.son("/api/v3/queue?pageSize=3000&includeEpisode=true", ttl=15)
         if not isinstance(q, dict):
             self.set(status="idle"); return 0
         bytorr = collections.defaultdict(lambda: {"series": None, "seasons": set()})
@@ -935,8 +1047,6 @@ class Engine:
         for dl, info in bytorr.items():
             sid = info["series"]
             if not sid or not info["seasons"]: continue
-            files = self.qb(f"/api/v2/torrents/files?hash={dl.lower()}")
-            if not isinstance(files, list) or len(files) < 2: continue
             wanted = set()
             for sn in info["seasons"]:
                 key = (sid, sn)
@@ -948,6 +1058,14 @@ class Engine:
                 for ep in miss_cache[key]:
                     wanted.add((sn, ep))
             if not wanted: continue
+            # Trimming doesn't change the file NAMES, so without a memory the same torrent
+            # matched again every 120s: a redundant files+filePrio round-trip per tick, a
+            # TRIMMED log line per tick, and trimmed_total counting one pack hundreds of times.
+            wkey = frozenset(wanted)
+            if self._trimmed.get(dl) == wkey:
+                continue
+            files = self.qb(f"/api/v2/torrents/files?hash={dl.lower()}")
+            if not isinstance(files, list) or len(files) < 2: continue
             skip, keep_hit = [], False
             for f in files:
                 name = f.get("name", ""); is_vid = name.lower().endswith(VIDEO)
@@ -959,16 +1077,21 @@ class Engine:
                 elif not is_vid:
                     skip.append(fid)
                 # unparseable video -> keep (safety)
-            if not keep_hit or not skip: continue
+            if not keep_hit or not skip:
+                self._trimmed[dl] = wkey     # nothing to do for this missing set; don't re-fetch
+                continue
             res = self.qb("/api/v2/torrents/filePrio",
                           {"hash": dl.lower(), "id": "|".join(str(i) for i in skip if i is not None),
                            "priority": 0})
             if not (isinstance(res, dict) and res.get("_error")):
+                self._trimmed[dl] = wkey
                 trimmed += 1
                 self.log(f"  TRIMMED {dl[:10]} skip {len(skip)}/{len(files)} files")
+        self._trimmed = {d: v for d, v in self._trimmed.items() if d in bytorr}   # drop departed torrents
         with self.lock:
             self.state["trimmed_total"] += trimmed
             self.state["last_trim"] = time.strftime("%Y-%m-%d %H:%M")
+            self.state["last_trim_ts"] = time.time()
         self._save_stats()
         if self.get_state()["status"] == "trimming":
             self.set(status="idle")

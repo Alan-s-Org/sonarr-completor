@@ -40,6 +40,7 @@ a.btn{text-decoration:none}
   <span id="status" class="badge b-idle">idle</span>
   <span id="activity" class="sm"></span>
   <span style="flex:1"></span>
+  <span class="sm" id="conn" style="color:var(--warn)"></span>
   <span class="sm" id="loopinfo"></span>
 </header>
 
@@ -81,48 +82,76 @@ a.btn{text-decoration:none}
 </div>
 
 <script>
+const $=id=>document.getElementById(id);
+let pending=[];            // series ids with a queued search, per the server
+let fails=0;               // consecutive poll failures -> shown, not swallowed
+
 async function act(a){await fetch('/api/'+a,{method:'POST'});setTimeout(refresh,400);}
-async function search(id,btn){btn.textContent='queued';btn.disabled=true;await fetch('/api/search/'+id,{method:'POST'});}
-function badge(s){const e=document.getElementById('status');e.textContent=s;e.className='badge b-'+s;}
+async function search(id){await fetch('/api/search/'+id,{method:'POST'});refresh();refreshShows();}
+function badge(s){const e=$('status');e.textContent=s;e.className='badge b-'+s;}
+
+// Self-scheduling pollers: each waits for its own response before booking the next run,
+// and backs off on failure, so a slow Sonarr can't stack up overlapping requests.
+function poll(fn,ms){(async function loop(){
+  if(!document.hidden) await fn();
+  setTimeout(loop, document.hidden ? ms*4 : ms*(fails?Math.min(fails+1,5):1));
+})();}
+
 async function refresh(){
   try{
     const st=await (await fetch('/api/status')).json();
+    fails=0;
+    pending=st.pending||[];
+    const stale=st.snapshot_age!=null&&st.snapshot_age>90;
     badge(st.paused?'paused':st.status);
-    document.getElementById('activity').textContent=st.activity||'';
+    $('activity').textContent=st.activity||'';
     const L=st.library||{};
-    document.getElementById('gauge').style.width=(L.pct||0)+'%';
-    document.getElementById('pcttxt').textContent=(L.pct!=null?L.pct+'% — '+L.have+'/'+L.want+' eps · '+L.free_gb+'GB free':'');
-    document.getElementById('s_have').textContent=L.have??'–';
-    document.getElementById('s_missing').textContent=L.missing??'–';
-    document.getElementById('s_inc').textContent=L.incomplete??'–';
-    document.getElementById('s_queue').textContent=(st.active??L.queue??'–')+(st.max_queue?(' / '+st.max_queue):'');
-    document.getElementById('runstats').textContent=
-      `grabbed ${st.grabbed_total} (sweep ${st.grabbed_sweep}${st.sweep_progress?' · '+st.sweep_progress:''}) · via-prowlarr ${st.prowlarr_grabbed??0} · fails ${st.fails} · needs-manual ${st.needs_manual} · retry-backoff ${st.backoff??0} · trimmed ${st.trimmed_total} · reaped ${st.reaped_total??0} · last sweep ${st.last_sweep||'—'}`;
-    document.getElementById('loopinfo').textContent=`loop ${Math.round(st.loop_interval/60)}min · queue max ${st.max_queue}`;
-  }catch(e){}
+    // Only move the gauge on real numbers: `L.pct||0` used to animate a healthy 87%
+    // library down to 0% for one frame every time a Sonarr call hiccuped.
+    if(L.pct!=null){
+      $('gauge').style.width=L.pct+'%';
+      $('pcttxt').textContent=L.pct+'% — '+L.have+'/'+L.want+' eps · '+L.free_gb+'GB free';
+      $('s_have').textContent=L.have;$('s_missing').textContent=L.missing;$('s_inc').textContent=L.incomplete;
+    }
+    $('s_queue').textContent=(st.active??L.queue??'–')+(st.max_queue?(' / '+st.max_queue):'');
+    $('runstats').textContent=
+      `grabbed ${st.grabbed_total} (sweep ${st.grabbed_sweep}${st.sweep_progress?' · '+st.sweep_progress:''}) · via-prowlarr ${st.prowlarr_grabbed??0} · fails ${st.fails} · needs-manual ${st.needs_manual} · retry-backoff ${st.backoff??0} · trimmed ${st.trimmed_total} · reaped ${st.reaped_total??0} · last sweep ${st.last_sweep||'—'} · last trim ${st.last_trim||'—'}`;
+    $('loopinfo').textContent=`loop ${Math.round(st.loop_interval/60)}min · queue max ${st.max_queue}`
+      +(st.queued_jobs?` · ${st.queued_jobs} queued`:'')+(stale?` · data ${st.snapshot_age}s old`:'');
+    $('conn').textContent=stale?'stale':'';
+  }catch(e){ fails++; $('conn').textContent='disconnected ('+fails+')'; }
 }
 async function refreshShows(){
   try{
     const d=await (await fetch('/api/shows')).json();
-    document.getElementById('showcount').textContent='('+d.shows.length+')';
-    document.getElementById('shows').innerHTML=d.shows.map(s=>{
-      const pct=s.want?Math.round(100*s.have/s.want):0;
-      return `<tr><td>${s.title.replace(/</g,'&lt;')}</td><td class="r">${s.have}/${s.want}</td>
-      <td><span class="mini"><div style="width:${pct}%"></div></span></td>
-      <td class="r">${s.missing}</td>
-      <td><button onclick="search(${s.id},this)">search</button></td></tr>`;
-    }).join('');
-  }catch(e){}
+    fails=0;
+    $('showcount').textContent='('+d.shows.length+')';
+    const tb=$('shows');tb.replaceChildren();
+    for(const s of d.shows){
+      const pct=s.want?Math.round(100*s.have/s.want):0, tr=document.createElement('tr');
+      const td=(t,cls)=>{const e=document.createElement('td');if(cls)e.className=cls;e.textContent=t;return e;};
+      tr.append(td(s.title));                       // textContent, so no escaping to get wrong
+      tr.append(td(`${s.have}/${s.want}`,'r'));
+      const bar=document.createElement('td'),wrap=document.createElement('span'),fill=document.createElement('div');
+      wrap.className='mini';fill.style.width=pct+'%';wrap.append(fill);bar.append(wrap);tr.append(bar);
+      tr.append(td(s.missing,'r'));
+      const act=document.createElement('td'),btn=document.createElement('button');
+      const queued=pending.includes(s.id);
+      btn.textContent=queued?'queued':'search';btn.disabled=queued;
+      btn.addEventListener('click',()=>{btn.textContent='queued';btn.disabled=true;search(s.id);});
+      act.append(btn);tr.append(act);
+      tb.append(tr);
+    }
+  }catch(e){ fails++; }
 }
 async function refreshLog(){
   try{
     const d=await (await fetch('/api/log')).json();
-    const el=document.getElementById('log');const atBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-30;
+    const el=$('log');const atBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-30;
     el.textContent=d.lines.join('\n');if(atBottom)el.scrollTop=el.scrollHeight;
   }catch(e){}
 }
-refresh();refreshShows();refreshLog();
-setInterval(refresh,3000);setInterval(refreshLog,3000);setInterval(refreshShows,15000);
+poll(refresh,3000);poll(refreshLog,3000);poll(refreshShows,15000);
 </script>
 </body>
 </html>
