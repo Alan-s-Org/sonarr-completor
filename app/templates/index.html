@@ -115,7 +115,7 @@ async function refresh(){
     }
     $('s_queue').textContent=(st.active??L.queue??'–')+(st.max_queue?(' / '+st.max_queue):'');
     $('runstats').textContent=
-      `grabbed ${st.grabbed_total} (sweep ${st.grabbed_sweep}${st.sweep_progress?' · '+st.sweep_progress:''}) · via-prowlarr ${st.prowlarr_grabbed??0} · fails ${st.fails} · needs-manual ${st.needs_manual} · retry-backoff ${st.backoff??0} · trimmed ${st.trimmed_total} · reaped ${st.reaped_total??0} · last sweep ${st.last_sweep||'—'} · last trim ${st.last_trim||'—'}`;
+      `grabbed ${st.grabbed_total} (sweep ${st.grabbed_sweep}${st.sweep_progress?' · '+st.sweep_progress:''}) · via-prowlarr ${st.prowlarr_grabbed??0} · fails ${st.fails} · needs-manual ${st.needs_manual} · retry-backoff ${st.backoff??0} · trimmed ${st.trimmed_total} · reaped ${st.reaped_total??0}${st.integral_candidates?' · integral? '+st.integral_candidates:''} · last sweep ${st.last_sweep||'—'} · last trim ${st.last_trim||'—'}`;
     $('loopinfo').textContent=`loop ${Math.round(st.loop_interval/60)}min · queue max ${st.max_queue}`
       +(st.queued_jobs?` · ${st.queued_jobs} queued`:'')+(stale?` · data ${st.snapshot_age}s old`:'');
     $('conn').textContent=stale?'stale':'';

@@ -25,6 +25,7 @@ class Config:
         self.reap_stalled = env("REAP_STALLED", "yes").lower() in ("1", "yes", "true")
         self.clear_zombies = env("CLEAR_ZOMBIES", "yes").lower() in ("1", "yes", "true")
         self.ai_tickets = env("AI_TICKETS", "yes").lower() in ("1", "yes", "true")
+        self.integral_diag = env("INTEGRAL_DIAG", "yes").lower() in ("1", "yes", "true")
         self.no_seed_public = env("NO_SEED_PUBLIC", "yes").lower() in ("1", "yes", "true")
         self.public_delete_grace = float(env("PUBLIC_DELETE_GRACE_MIN", "10")) * 60
         self.stall_timeout = int(env("STALL_TIMEOUT_MIN", "20")) * 60   # 0-seed grab is dead after this
@@ -65,6 +66,7 @@ class Engine:
             "fails": 0,
             "needs_manual": 0,
             "trimmed_total": 0,
+            "integral_candidates": 0,  # INTEGRAL/multi-season releases the pack filter dropped
             "sweep_progress": "",
         }
         self._io_warned = False                  # state-dir write failures: warn once, not every save
@@ -83,6 +85,8 @@ class Engine:
         self._trimmed = {}                       # downloadId -> the file set we already deprioritized
         self._tickets_filed = {k: 0.0 for k in self._read_json("tickets_filed.json", [])}
         self._nm_batch = []                      # NEEDS-MANUAL items of the current sweep
+        self._integral_seen = set()              # (seriesId, normed title) already noted this sweep
+        self._integral_batch = []                # INTEGRAL/multi-season candidates seen this sweep
         self._bl_cache = (0.0, set())            # (ts, {normed sourceTitles}) — Sonarr blocklist, TTL-cached
 
     # retry backoff: after a season returns nothing usable, wait this long before re-searching
@@ -386,6 +390,75 @@ class Engine:
         by_se = (rs == sn) and (ep.get("episodeNumber") in en)
         by_abs = bool(ep.get("absoluteEpisodeNumber")) and ep.get("absoluteEpisodeNumber") in an
         return by_se or by_abs
+
+    # ---------- INTEGRAL / multi-season diagnostics ----------
+    # Complete-series naming as it actually appears on FR trackers. Deliberately broad:
+    # this is diagnostic only — nothing is ever grabbed off the back of a match.
+    # NB: scene names separate words with dots, so every gap is [\s._-]+, not \s+.
+    SEP = r"[\s._-]"
+    INTEGRAL_RE = re.compile(
+        r"(?i)(\bint[ée]grale?\b|\bcoffret\b"
+        rf"|\bcomplete?{SEP}+(?:series|seasons?)\b"                         # COMPLETE.SERIES
+        rf"|\bS\d{{1,2}}{SEP}*[-–]{SEP}*S?\d{{1,2}}\b"                      # S01-S08 / S01.-.08
+        rf"|\bsaisons?{SEP}*\d{{1,2}}{SEP}*(?:[-–]|à|a){SEP}*\d{{1,2}}\b"   # Saisons 1-5 / Saison.1.a.5
+        rf"|\bseasons?{SEP}*\d{{1,2}}{SEP}*[-–]{SEP}*\d{{1,2}}\b)")         # Seasons 1-8
+
+    def _note_integral(self, series, sn, rel, kept, allowed):
+        """Record complete-series / multi-season releases that the pack filter discarded.
+
+        The filter demands `fullSeason AND _season_of(r) == sn`, so an INTEGRALE spanning
+        S01-S08 is invisible for every season except whichever one Sonarr parsed it as.
+        Supporting those needs to know what Sonarr actually reports for them — whether it
+        parses a season at all, and what it says when it rejects them — so this writes the
+        raw fields to $STATE_DIR/integral-candidates.json. It grabs nothing."""
+        if not self.cfg.integral_diag:
+            return
+        kept_guids = {r.get("guid") for r in kept}
+        for r in rel:
+            title = r.get("title") or ""
+            if r.get("guid") in kept_guids or not self.INTEGRAL_RE.search(title):
+                continue
+            key = (series["id"], self._norm(title))
+            if key in self._integral_seen:
+                continue                      # same release resurfaces for every season
+            self._integral_seen.add(key)
+            why = []
+            if not r.get("fullSeason"):
+                why.append("not fullSeason")
+            elif self._season_of(r) != sn:
+                why.append(f"parsed season {self._season_of(r)}, wanted S{sn}")
+            if not self.pack_forceable(r):
+                why.append("rejection not bypassable")
+            if not self.usable(r, allowed, self.cfg.min_pack):
+                why.append("failed usable()")
+            self._integral_batch.append({
+                "series": series["title"], "seriesId": series["id"], "seenAtSeason": sn,
+                "title": title[:250], "droppedBecause": why,
+                "fullSeason": bool(r.get("fullSeason")),
+                "seasonNumber": r.get("seasonNumber"),
+                "mappedSeasonNumber": r.get("mappedSeasonNumber"),
+                "episodeNumbers": r.get("episodeNumbers") or [],
+                "rejected": bool(r.get("rejected")),
+                "rejections": r.get("rejections") or [],
+                "quality": ((r.get("quality") or {}).get("quality") or {}).get("name"),
+                "languages": [l.get("name") for l in (r.get("languages") or [])],
+                "langTier": TIER_NAME[self.lang_tier(r)],
+                "sizeGB": round((r.get("size") or 0) / 1e9, 1),
+                "seeders": r.get("seeders"), "indexer": r.get("indexer"),
+            })
+            self.log(f"  INTEGRAL? [{'; '.join(why) or 'kept-eligible'}] {title[:60]}")
+
+    def _flush_integral(self):
+        if not self._integral_batch:
+            return
+        prev = self._read_json("integral-candidates.json", [])
+        prev = prev if isinstance(prev, list) else []
+        self._write_json("integral-candidates.json",
+                         ([{"sweep": time.strftime("%Y-%m-%d %H:%M")}] +
+                          self._integral_batch + prev)[:300])
+        self.log(f"  {len(self._integral_batch)} INTEGRAL/multi-season candidate(s) "
+                 f"logged to integral-candidates.json")
+        self._integral_batch = []
 
     # ---------- free space (display only) ----------
     def disk_free_gb(self):
@@ -741,6 +814,7 @@ class Engine:
             singles = [r for r in rel if not r.get("fullSeason") and not r.get("rejected")
                        and self.usable(r, allowed, self.cfg.min_single)]
             apacks = [r for r in packs if not r.get("rejected")]
+            self._note_integral(s, sn, rel, packs, allowed)   # diagnostic only, grabs nothing
 
             # --- Sonarr path: pick exactly what Sonarr would (approved, releaseWeight order).
             # ONE exception: an episode with no single release but a season pack available —
@@ -807,6 +881,7 @@ class Engine:
 
     def sweep(self, stop_check=lambda: False):
         self.set(status="sweeping", grabbed_sweep=0, needs_manual=0)
+        self._integral_seen = set(); self._integral_batch = []
         self.enforce_public_policy()   # a sweep can run for hours; don't let publics seed meanwhile
         targets = self.list_targets()
         self.log(f"SWEEP start: {len(targets)} incomplete shows")
@@ -822,6 +897,8 @@ class Engine:
         if self.get_state()["status"] == "sweeping":
             self.set(status="idle")
         self.log(f"SWEEP done: grabbed {self.get_state()['grabbed_sweep']} this pass")
+        self.set(integral_candidates=len(self._integral_seen))
+        self._flush_integral()
         if self._nm_batch:
             items = sorted(set(self._nm_batch))
             self.ticket("no-release",

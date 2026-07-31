@@ -49,6 +49,7 @@ Defaults in parentheses; `yes`/`no` toggles are read as `1|yes|true` = on.
 | `REAP_STALLED` | yes | **Deletes + blocklists** 0-seed downloads from `EN_TRACKERS` idle longer than `STALL_TIMEOUT_MIN` (20). |
 | `NO_SEED_PUBLIC` | yes | Stops public (non-private) torrents on completion and **deletes torrent + files** `PUBLIC_DELETE_GRACE_MIN` (10) after they leave the Sonarr queue. The library copy survives (hardlink/copy). |
 | `AI_TICKETS` | yes | Writes deduped JSON tickets to `$STATE_DIR/ai-tickets/` for the host's AI dispatcher. |
+| `INTEGRAL_DIAG` | yes | Read-only. Logs complete-series/multi-season releases the pack filter drops — see below. Grabs nothing. |
 
 `EN_TRACKERS` (`pirate bay,nyaa`) scopes both reapers — they only ever touch grabs from these trackers, never Sonarr's native downloads.
 
@@ -67,6 +68,25 @@ Every upstream call is stubbed, so nothing talks to Sonarr/qB/Prowlarr — safe 
 anywhere. `test_smoke.py` drives a full sweep, the janitors and every HTTP route;
 `test_regressions.py` pins the bugs that used to kill the worker thread.
 
+## INTEGRAL / multi-season releases — known gap, currently instrumented only
+The pack path requires `fullSeason` **and** the release's season to equal the season being
+filled. A complete-series release (`INTEGRALE`, `Saisons 1-5`, `S01-S08`, `COMPLETE SERIES`,
+`Coffret`) therefore can't be picked up: Sonarr parses it as at most one season, so it is
+invisible for every other season — and where Sonarr rejects it outright, the reason isn't in
+`BYPASS_REJ`, so `pack_forceable` refuses it too.
+
+`INTEGRAL_DIAG` (on by default) records each one it discards to
+`$STATE_DIR/integral-candidates.json` — title, `fullSeason`, `seasonNumber`,
+`mappedSeasonNumber`, Sonarr's verbatim `rejections`, size, seeders, language tier, and which
+filter dropped it — plus an `INTEGRAL?` line in the log and a count in the dashboard footer.
+**It grabs nothing.** The point is to see what Sonarr actually reports for these releases on
+your trackers before a grab path is designed, since the answer decides the design: if Sonarr
+parses a season, the fix is to widen the season match; if it rejects them as unsupported, the
+release has to go to qBittorrent directly (as the Prowlarr fallback already does) — and note
+that Sonarr's queue then carries no records for it, so `trim_packs` would never see it and
+the whole integral would download unless it is trimmed at add time.
+
 ## Not yet (roadmap)
-Needs-manual triage queue · config UI + exclusion list · Prowlarr indexer back-off ·
-Radarr (movies) · history/audit graph · notifications · dry-run toggle.
+Multi-season/INTEGRAL grabbing (see above) · needs-manual triage queue · config UI +
+exclusion list · Prowlarr indexer back-off · Radarr (movies) · history/audit graph ·
+notifications · dry-run toggle.
