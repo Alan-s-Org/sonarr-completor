@@ -44,11 +44,20 @@ Repository field. The package is private by default — make it public, or
 `docker login ghcr.io` with a PAT that has `read:packages`.
 
 ## CI — `.github/workflows/docker.yml`
-On every push and PR: run `tests/run.py`, then build the image and **actually start it** —
-a container that boots with no `SONARR_API_KEY` must exit non-zero, and one that boots with
-a key must serve `/healthz` and reach Docker `healthy`. Only then does a push to `main` (or a
-`v*` tag) publish. PRs build and boot-test but never publish. Layers are cached between runs,
-and the publish step re-tags what the test step already built rather than rebuilding it.
+Runs on a push to **any** branch (and on `v*` tags, and manually): run `tests/run.py`, then
+build the image and **actually start it** — a container that boots with no `SONARR_API_KEY`
+must exit non-zero, and one that boots with a key must serve `/healthz` and reach Docker
+`healthy`. Only then does it publish. Layers are cached between runs, and the publish step
+re-tags what the test step already built rather than rebuilding it.
+
+Every branch publishes its own tag, so a branch build can be pulled onto the Unraid box and
+tried before merging:
+```bash
+docker pull ghcr.io/n0de0ne/sonarr-completor:claude-remove-250gb-limit-k5yqzu
+```
+Slashes in a branch name become dashes. `latest` is reserved for the default branch, so
+pulling `latest` never picks up a branch build. Branch tags aren't cleaned up automatically —
+delete stale ones from the repo's Packages page when they pile up.
 
 ## Config (env / Unraid template fields)
 Defaults in parentheses; `yes`/`no` toggles are read as `1|yes|true` = on.
