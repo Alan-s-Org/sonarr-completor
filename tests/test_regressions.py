@@ -81,4 +81,24 @@ assert not os.path.exists(p + ".tmp"), "temp file left behind"
 assert eng5._load_attempts() == eng5.attempts
 print("  6 ok · atomic write, no temp left, round-trips")
 
+
+# --- 7. a failed quality-profile fetch must skip the series, not declare every episode
+#        unreachable (empty `allowed` makes usable() reject everything)
+eng6 = E.Engine(E.Config())
+seen = []
+def son6(path, method="GET", data=None, timeout=120, attempts=2, ttl=0):
+    seen.append(path)
+    if path.startswith("/api/v3/series/"):
+        return {"id": 1, "title": "Show", "qualityProfileId": 7}
+    if path.startswith("/api/v3/qualityprofile"):
+        return {"_error": "HTTP 500"}          # transient Sonarr hiccup
+    raise AssertionError(f"kept going after the profile failed: {path}")
+eng6.son = son6
+eng6.attempts = {}            # ignore what test 6 persisted into the shared state dir
+eng6.grab_series(1)
+assert eng6.state["needs_manual"] == 0, "flagged NEEDS-MANUAL on a profile fetch failure"
+assert eng6.attempts == {}, "burned the season into retry backoff"
+assert not any("episode" in p for p in seen), seen
+print("  7 ok · profile fetch failure skips the series, no backoff, no needs-manual")
+
 print("BUGS OK")

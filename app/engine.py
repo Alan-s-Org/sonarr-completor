@@ -766,8 +766,19 @@ class Engine:
         s = self.son(f"/api/v3/series/{series_id}")
         if not isinstance(s, dict) or s.get("_error"):
             return
-        prof = self.son(f"/api/v3/qualityprofile/{s['qualityProfileId']}")
-        allowed = self.allowed_qualities(prof if isinstance(prof, dict) else {})
+        # The whole selection flow is gated on this profile: usable() drops anything whose
+        # quality isn't in `allowed`. A failed fetch returns {"_error": ...}, which is still
+        # a dict, so allowed_qualities() quietly yielded an EMPTY set — every release then
+        # looked unusable and the series was reported as having no release anywhere, with
+        # every episode flagged NEEDS-MANUAL, the season pushed into escalating backoff
+        # (6h/1d/3d/7d) and an AI ticket filed. Skip the series instead; next sweep retries.
+        prof = self.son(f"/api/v3/qualityprofile/{s['qualityProfileId']}", ttl=300)
+        allowed = self.allowed_qualities(prof) if isinstance(prof, dict) else set()
+        if not allowed:
+            why = prof.get("_error") if isinstance(prof, dict) else "unreadable"
+            self.log(f"  SKIP {s['title']}: quality profile {s['qualityProfileId']} "
+                     f"unavailable ({why or 'no allowed qualities'})")
+            return
         eps = self.son(f"/api/v3/episode?seriesId={series_id}")
         if not isinstance(eps, list): return
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
