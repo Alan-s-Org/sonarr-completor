@@ -1,5 +1,7 @@
 services:
   sonarr-completor:
+    # Builds locally. To use the image CI publishes instead, drop `build:` and set
+    # image: ghcr.io/n0de0ne/sonarr-completor:latest   (then `docker compose pull`)
     build: .
     image: sonarr-completor:latest
     container_name: sonarr-completor

@@ -1,5 +1,7 @@
 # Sonarr Completor
 
+[![build](https://github.com/n0de0ne/sonarr-completor/actions/workflows/docker.yml/badge.svg)](https://github.com/n0de0ne/sonarr-completor/actions/workflows/docker.yml)
+
 Huntarr-style TV completion for Sonarr, packaged as a small Docker container with a web dashboard.
 
 ## What it does
@@ -29,6 +31,24 @@ Either way it reaches Sonarr (8989), qB (1290) and Prowlarr (9696) by API.
 docker compose build && docker compose up -d      # from the repo root
 ```
 After editing code, rebuild and recreate the container (Unraid: Docker tab → sonarr-completor → force update won't rebuild a local image; rebuild via the command above, then restart).
+
+### Or pull the image CI builds
+Every push to `main` publishes to GHCR, so the Unraid box can pull instead of building:
+```bash
+docker pull ghcr.io/n0de0ne/sonarr-completor:latest
+```
+Tags: `latest` (main), `sha-<short>` for a specific commit, and `1.2` / `1.2.3` if you push a
+`v*` tag. In `docker-compose.yml` drop `build:` and set
+`image: ghcr.io/n0de0ne/sonarr-completor:latest`; on Unraid put that in the template's
+Repository field. The package is private by default — make it public, or
+`docker login ghcr.io` with a PAT that has `read:packages`.
+
+## CI — `.github/workflows/docker.yml`
+On every push and PR: run `tests/run.py`, then build the image and **actually start it** —
+a container that boots with no `SONARR_API_KEY` must exit non-zero, and one that boots with
+a key must serve `/healthz` and reach Docker `healthy`. Only then does a push to `main` (or a
+`v*` tag) publish. PRs build and boot-test but never publish. Layers are cached between runs,
+and the publish step re-tags what the test step already built rather than rebuilding it.
 
 ## Config (env / Unraid template fields)
 Defaults in parentheses; `yes`/`no` toggles are read as `1|yes|true` = on.
